@@ -58,9 +58,9 @@ model and the room semantics, so ported code looks almost the same as the origin
 | Windows + WSL | `build.sh` and `run.sh` are bash scripts that call the Windows Defold install and engine. |
 
 > [!NOTE]
-> `build.sh` expects Defold at `C:\defold` (`/mnt/c/defold`) and points to a specific
-> `packages/defold-<sha>.jar` and JDK version. Change the `J=` and `JAR=` lines if your install is
-> somewhere else or is a different version.
+> `build.sh` expects Defold at `C:\defold` (`/mnt/c/defold`) and uses the newest
+> `packages/defold-<sha>.jar` and `packages/jdk-*` it finds there, so editor updates don't break it.
+> Set `DEFOLD_DIR`, `BOB_JAR` or `JAVA` to use a different install, jar or JDK.
 
 ## Quick start
 
