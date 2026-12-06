@@ -22,16 +22,12 @@ import json, os, re, shutil, struct, sys, zlib, argparse, math
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(HERE, "template")
+sys.path.insert(0, HERE)
+
+from gml.project import load_yy, event_name_from_file, EVENT_NAMES, MOUSE_EVENTS, OTHER_EVENTS  # noqa: E402
 
 
 # ---------------------------------------------------------------- helpers
-def load_yy(path):
-    with open(path, encoding="utf-8-sig") as f:
-        s = f.read()
-    s = re.sub(r",(\s*[}\]])", r"\1", s)
-    return json.loads(s)
-
-
 def lua_str(s):
     s = str(s)
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "") + '"'
@@ -149,50 +145,6 @@ def prop_value(vartype, value):
     if len(t) >= 2 and t[0] == t[-1] and t[0] == '"':
         return t[1:-1], False
     return t, True
-
-
-EVENT_NAMES = {
-    (0, 0): "create", (1, 0): "destroy", (12, 0): "cleanup",
-    (3, 0): "step", (3, 1): "step_begin", (3, 2): "step_end",
-    (8, 0): "draw", (8, 64): "draw_gui", (8, 72): "draw_begin", (8, 73): "draw_end",
-    (8, 74): "draw_gui_begin", (8, 75): "draw_gui_end", (8, 76): "draw_pre", (8, 77): "draw_post",
-}
-MOUSE_EVENTS = {0: "mouse_left_down", 1: "mouse_right_down", 2: "mouse_middle_down", 3: "mouse_no_button",
-                4: "mouse_left_pressed", 5: "mouse_right_pressed", 6: "mouse_middle_pressed",
-                7: "mouse_left_released", 8: "mouse_right_released", 9: "mouse_middle_released",
-                10: "mouse_enter", 11: "mouse_leave",
-                50: "global_left_down", 51: "global_right_down", 52: "global_middle_down",
-                53: "global_left_pressed", 54: "global_right_pressed", 55: "global_middle_pressed",
-                56: "global_left_released", 57: "global_right_released", 58: "global_middle_released",
-                60: "mouse_wheel_up", 61: "mouse_wheel_down"}
-OTHER_EVENTS = {0: "outside_room", 1: "intersect_boundary", 2: "game_start", 3: "game_end",
-                4: "room_start", 5: "room_end", 7: "animation_end", 8: "animation_update", 9: "animation_event"}
-for i in range(16):
-    OTHER_EVENTS[10 + i] = "user%d" % i
-    OTHER_EVENTS[40 + i] = "outside_view%d" % i
-
-
-def event_name_from_file(fname):
-    base = fname[:-4]
-    m = re.match(r"^(Create|Destroy|CleanUp|Step|Draw|Alarm|Mouse|Other|Keyboard|KeyPress|KeyRelease|Collision)_(.+)$", base)
-    if not m:
-        return None, base
-    kind, num = m.group(1), m.group(2)
-    if kind == "Collision":
-        return ("collision", num), base
-    n = int(num) if num.isdigit() else None
-    if kind == "Create": return "create", base
-    if kind == "Destroy": return "destroy", base
-    if kind == "CleanUp": return "cleanup", base
-    if kind == "Step": return {0: "step", 1: "step_begin", 2: "step_end"}.get(n, base), base
-    if kind == "Draw": return EVENT_NAMES.get((8, n), "draw_%s" % num), base
-    if kind == "Alarm": return "alarm%d" % n, base
-    if kind == "Mouse": return MOUSE_EVENTS.get(n, "mouse_%s" % num), base
-    if kind == "Other": return OTHER_EVENTS.get(n, "other_%s" % num), base
-    if kind == "Keyboard": return "key_down_%s" % num, base
-    if kind == "KeyPress": return "key_pressed_%s" % num, base
-    if kind == "KeyRelease": return "key_released_%s" % num, base
-    return None, base
 
 
 # ---------------------------------------------------------------- Defold text formats

@@ -4,6 +4,12 @@
     python3 -m gml --dump FILE...          also print the AST of each file
     python3 -m gml --tokens FILE...        print the token stream
 
+    python3 -m gml --scope PROJECT_DIR...  semantic pass over a GameMaker project (.yyp): print
+                                           diagnostics and a summary (exit status 1 on errors)
+        --functions                        also list script functions and their use of self
+        --symbols                          also list how every identifier was resolved
+        -v                                 include info diagnostics
+
 Directories are searched recursively for *.gml. Macros from every file given are collected
 first, as GameMaker does for a whole project.
 """
@@ -39,7 +45,13 @@ def main(argv=None):
     ap.add_argument("--dump", action="store_true", help="print the AST")
     ap.add_argument("--tokens", action="store_true", help="print tokens")
     ap.add_argument("-q", "--quiet", action="store_true", help="only print the summary")
+    ap.add_argument("--scope", action="store_true", help="analyze GameMaker project directories")
+    ap.add_argument("--functions", action="store_true", help="with --scope: list script functions")
+    ap.add_argument("--symbols", action="store_true", help="with --scope: list identifier resolutions")
+    ap.add_argument("-v", "--verbose", action="store_true", help="with --scope: info diagnostics too")
     a = ap.parse_args(argv)
+    if a.scope:
+        return scope_main(a)
 
     files = list(gml_files(a.paths))
     sources = {f: read(f) for f in files}
@@ -68,6 +80,49 @@ def main(argv=None):
     print(f"{len(files)} files, {nlines} lines, {nstmt} nodes, {len(macros)} macros, "
           f"{nerr} errors", file=sys.stderr)
     return 1 if nerr else 0
+
+
+def scope_main(a):
+    from gml.project import load_project
+    from gml.scope import analyze
+    status = 0
+    for path in a.paths:
+        proj = load_project(path)
+        an = analyze(proj)
+        print("== %s (%s)" % (proj.name, path))
+        if a.symbols:
+            for u in proj.units():
+                for n in u.program.walk():
+                    sym = getattr(n, "sym", None)
+                    if n.kind == "Ident" and sym is not None:
+                        extra = (" -> " + sym.lua) if sym.lua and sym.lua != sym.name else ""
+                        print("%s:%d\t%s\t%s%s%s" % (u.where, n.line, n.name, sym.kind,
+                                                     " (write)" if sym.write else "", extra))
+        if a.functions:
+            for name, f in sorted(an.functions.items()):
+                flags = [k for k in ("needs_self", "uses_self", "uses_other", "uses_current", "referenced")
+                         if getattr(f, k)]
+                lua = " -> " + f.lua if f.lua != name else ""
+                print("%s:%d\t%s %s(%s)%s\t%s" % (f.unit.where, f.line, f.kind, name,
+                                                   ", ".join(f.params), lua, " ".join(flags)))
+        nerr = 0
+        for d in an.diagnostics:
+            nerr += d.severity == "error"
+            if (d.severity != "info" or a.verbose) and not a.quiet:
+                print(d)
+        counts = {}
+        for d in an.diagnostics:
+            counts[d.severity] = counts.get(d.severity, 0) + 1
+        units = list(proj.units())
+        sys.stdout.flush()
+        print("%d code units, %d identifiers, %d script functions (%d need self), %d enums; "
+              "%d errors, %d warnings, %d info" % (
+                  len(units), sum(an.counts.values()), len(an.functions),
+                  sum(f.needs_self for f in an.functions.values()), len(an.enums),
+                  counts.get("error", 0), counts.get("warning", 0), counts.get("info", 0)),
+              file=sys.stderr)
+        status = status or (1 if nerr else 0)
+    return status
 
 
 if __name__ == "__main__":

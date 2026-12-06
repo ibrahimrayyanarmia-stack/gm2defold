@@ -10,8 +10,9 @@ model and the room semantics, so ported code looks almost the same as the origin
 > **Project status: asset converter + runtime.** gm2defold converts all assets and metadata
 > automatically. It does not translate GML to Lua yet: it writes Lua stubs that contain the
 > original GML, and you port the logic by hand.
-> An automatic GML→Lua transpiler is in progress. Its first stage, the GML lexer and parser
-> (`gml/`), is complete, but the converter doesn't use it yet (see [GML parser](#gml-parser)).
+> An automatic GML→Lua transpiler is in progress. Its first two stages are complete: the GML
+> lexer and parser, and the semantic pass that resolves every identifier of a project (`gml/`).
+> The converter doesn't use them to generate code yet (see [GML front end](#gml-front-end)).
 
 ---
 
@@ -22,7 +23,7 @@ model and the room semantics, so ported code looks almost the same as the origin
 - [Quick start](#quick-start)
 - [Usage](#usage)
 - [How it works](#how-it-works)
-- [GML parser](#gml-parser)
+- [GML front end](#gml-front-end)
 - [Project layout](#project-layout)
 - [Supported features](#supported-features)
 - [Testing your port](#testing-your-port)
@@ -155,10 +156,12 @@ The runtime runs the GameMaker event order every frame: begin step, alarms, step
 end step, then the draw events. It inherits events through parents, calls `draw_self()` when an
 object has no draw event, and handles room transitions and persistent instances.
 
-## GML parser
+## GML front end
 
-`gml/` is a standalone GML 2.3+ front end. It is the first stage of the planned transpiler, and
-code generation will be built on top of it.
+`gml/` is a standalone GML 2.3+ front end: a lexer, a parser and a semantic pass. It is the first
+part of the planned transpiler, and code generation will be built on top of it.
+
+### Parser
 
 - **Lexer** (`gml/lexer.py`):
   - Numbers in every GML form: `$FF`, `0x`, `0b`, `.5`, `1_000` and `#RRGGBB` colours.
@@ -202,6 +205,51 @@ python3 -m gml --dump file.gml           # print the AST
 python3 -m gml --tokens file.gml         # print the token stream
 ```
 
+### Semantic pass
+
+`gml/scope.py` loads a whole project (`gml/project.py` reads the `.yyp`: object events, scripts,
+room and instance creation code) and resolves every identifier the way GameMaker does:
+
+- **What each name is**: a local (`var`, parameter), a built-in instance variable (`x`,
+  `image_index`), an instance or struct variable (`self.name` in Lua), a global (`globalvar`,
+  `global.x`, script-level variables), a built-in global (`room`, `mouse_x`), an enum member
+  (inlined as a constant), an asset, a user script function, or a runtime function or constant.
+- **What `self` is** in each piece of code: the instance in events, the struct in constructors
+  and struct-literal methods, the `with` target inside `with`, the global struct at script top
+  level, and the *caller's* instance in script functions.
+- **Which script functions need their caller's instance**: a function that reads or writes
+  instance variables implicitly (directly, in a method it creates, or by calling such a
+  function outside a `with`) gets `needs_self`, so the generated Lua can pass `self` to it.
+  Functions that only call implicit-self built-ins (`place_meeting`, `instance_destroy()`) are
+  marked `uses_current` instead, because the runtime handles those through `gm.current`.
+- **Member access**: `objX.var` (first instance on read, every instance on write), `global.x`,
+  `EnumName.member` (with its constant value) and plain field access.
+- **Lua names**: locals and script functions that would clash with Lua keywords, Lua/Defold
+  globals or runtime helpers (`end`, `next`, `msg`, `str`, ...) are renamed, and GML `string()`
+  maps to the runtime's `str()`.
+- **Diagnostics** (with file and line): built-in functions, variables and constants that the
+  runtime doesn't implement, names that are read but never assigned anywhere, unknown enum
+  members, globals that are never assigned, and asset names that would overwrite a Lua or Defold
+  global.
+
+The runtime's list of functions is read from `template/gm/*.lua`, so the diagnostics stay
+correct as the runtime grows.
+
+```python
+from gml import load_project, analyze
+
+a = analyze(load_project("path/to/MyGame"))
+a.functions["scr_move"].needs_self      # True if it uses the calling instance's variables
+for d in a.diagnostics:
+    print(d)                             # objects/obj_x/Step_0.gml:12: error: function 'foo' ...
+```
+
+```bash
+python3 -m gml --scope path/to/MyGame               # diagnostics + summary
+python3 -m gml --scope --functions path/to/MyGame   # script functions and their use of self
+python3 -m gml --scope --symbols path/to/MyGame     # how every identifier was resolved
+```
+
 ## Project layout
 
 ```
@@ -209,7 +257,7 @@ gm2defold/
 ├── gm2defold.py        Converter
 ├── build.sh            Headless build with bob
 ├── run.sh              Run, log, screenshot, scripted input
-├── gml/                GML lexer, parser and AST (transpiler front end)
+├── gml/                GML front end: lexer, parser, AST, project loader, semantic pass
 ├── tests/              Unit tests (python3 -m unittest discover -s tests)
 ├── template/
 │   ├── gm/             Runtime: gm.lua, draw.lua, audio.lua, lib.lua
@@ -268,7 +316,7 @@ The main goal is a **fully automatic GML → Lua transpiler**, so a GameMaker pr
 playable Defold project with no manual porting. The planned steps are:
 
 - [x] GML lexer and parser (GML 2.3+ syntax, structs, methods, constructors, error recovery)
-- [ ] Scope resolution (locals, instance variables, globals, assets, script functions)
+- [x] Scope resolution (locals, instance variables, globals, assets, script functions)
 - [ ] Lua code generation that applies the rules automatically (Lua 5.1 / HTML5 safe)
 - [ ] Runtime coverage: surfaces through render targets, audio buffers, automatic mp3 conversion
 - [ ] A conversion report and `--strict` mode
