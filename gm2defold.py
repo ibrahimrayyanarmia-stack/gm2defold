@@ -635,7 +635,8 @@ def convert(src, dst, args):
     tdst = os.path.join(dst, "gm")
     if os.path.isdir(tdst):
         shutil.rmtree(tdst)
-    shutil.copytree(os.path.join(TEMPLATE, "gm"), tdst)
+    # copyfile: new modification dates, or cleaners of temporary folders take the files for old ones
+    shutil.copytree(os.path.join(TEMPLATE, "gm"), tdst, copy_function=shutil.copyfile)
     os.makedirs(os.path.join(dst, "main"), exist_ok=True)
     for f in os.listdir(os.path.join(TEMPLATE, "main")):
         shutil.copyfile(os.path.join(TEMPLATE, "main", f), os.path.join(dst, "main", f))
