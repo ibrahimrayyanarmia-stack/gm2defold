@@ -1,4 +1,4 @@
-"""Command line front end for the GML parser.
+"""Command line front end for the GML parser and code generator.
 
     python3 -m gml FILE_OR_DIR...          parse, report errors (exit status 1 if any)
     python3 -m gml --dump FILE...          also print the AST of each file
@@ -9,6 +9,7 @@
         --functions                        also list script functions and their use of self
         --symbols                          also list how every identifier was resolved
         -v                                 include info diagnostics
+    python3 -m gml --lua PROJECT_DIR...    print the Lua generated for every event and script
 
 Directories are searched recursively for *.gml. Macros from every file given are collected
 first, as GameMaker does for a whole project.
@@ -46,10 +47,13 @@ def main(argv=None):
     ap.add_argument("--tokens", action="store_true", help="print tokens")
     ap.add_argument("-q", "--quiet", action="store_true", help="only print the summary")
     ap.add_argument("--scope", action="store_true", help="analyze GameMaker project directories")
+    ap.add_argument("--lua", action="store_true", help="print the Lua code of GameMaker project directories")
     ap.add_argument("--functions", action="store_true", help="with --scope: list script functions")
     ap.add_argument("--symbols", action="store_true", help="with --scope: list identifier resolutions")
     ap.add_argument("-v", "--verbose", action="store_true", help="with --scope: info diagnostics too")
     a = ap.parse_args(argv)
+    if a.lua:
+        return lua_main(a)
     if a.scope:
         return scope_main(a)
 
@@ -80,6 +84,21 @@ def main(argv=None):
     print(f"{len(files)} files, {nlines} lines, {nstmt} nodes, {len(macros)} macros, "
           f"{nerr} errors", file=sys.stderr)
     return 1 if nerr else 0
+
+
+def lua_main(a):
+    from gml import Generator, load_project, analyze
+    sys.setrecursionlimit(20000)
+    for path in a.paths:
+        gen = Generator(analyze(load_project(path)))
+        for u in gen.analysis.project.units():
+            code = gen.unit(u)
+            if not a.quiet:
+                print("-- %s\n%s\n" % (u.where, code))
+        sys.stdout.flush()
+        for u, line, message in gen.todo:
+            print("%s:%d: %s" % (u.where, line, message), file=sys.stderr)
+    return 0
 
 
 def scope_main(a):

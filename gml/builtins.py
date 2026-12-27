@@ -93,7 +93,9 @@ RUNTIME_HELPERS = {"arr", "current_time_ms", "first", "inherited", "ipairs0", "n
 RUNTIME_ALIASES = {"string": "str"}
 
 # Globals the runtime sets at run time (not visible to the static scan).
-RUNTIME_DYNAMIC = ({"mouse_x", "mouse_y", "room", "current_time", "delta_time", "fps", "fps_real"}
+RUNTIME_DYNAMIC = ({"mouse_x", "mouse_y", "room", "current_time", "delta_time", "fps", "fps_real",
+                    "current_year", "current_month", "current_day", "current_weekday",
+                    "current_hour", "current_minute", "current_second"}
                    | {"vk_numpad%d" % i for i in range(10)} | {"vk_f%d" % i for i in range(1, 13)})
 
 # ---------------------------------------------------------------------------------------------
@@ -116,14 +118,17 @@ render resource socket sound sprite sys tilemap timer vmath window zlib
 
 # Names the code generator emits on its own inside a function. A GML local with one of these
 # names is renamed so the generated helper calls keep working.
-CODEGEN_RESERVED = LUA_GLOBALS | RUNTIME_HELPERS | {"self", "other", "global", "noone", "all"}
+CODEGEN_RESERVED = LUA_GLOBALS | RUNTIME_HELPERS | {
+    "self", "other", "global", "noone", "all", "static", "argument", "argument_count",
+    "array_set", "floor", "method", "room_goto"}
 
 
 class Runtime:
     """Globals exported by the gm2defold runtime (template/gm/*.lua)."""
 
-    def __init__(self, names=(), current_users=(), source="(none)"):
+    def __init__(self, names=(), current_users=(), source="(none)", functions=()):
         self.names = set(names) | RUNTIME_DYNAMIC
+        self.functions = set(functions)
         self.current_users = set(current_users)
         self.source = source
 
@@ -132,6 +137,9 @@ class Runtime:
         if name in RUNTIME_ALIASES:
             return RUNTIME_ALIASES[name] in self.names
         return name in self.names and name not in RUNTIME_HELPERS
+
+    def is_function(self, name):
+        return self.lua_name(name) in self.functions
 
     def lua_name(self, name):
         """The Lua global that implements GML `name` (`string` -> `str`)."""
@@ -185,7 +193,7 @@ def _current_users(bodies):
     (`function place_meeting(x, y, obj, self)`), or by calling such a function."""
     # Target dispatch helpers only read gm.current to resolve `self`/`other` targets; following
     # them would mark every instance_* lookup as acting on the current instance.
-    skip = {"each", "first", "with_", "inherited"}
+    skip = {"each", "first", "with_", "inherited", "method", "script_execute"}
     users = set()
     calls = {}
     for name, lines in bodies.items():
@@ -221,7 +229,7 @@ def load_runtime(path=None):
                     n, b = scan_runtime_source(fh.read())
                 names |= n
                 bodies.update(b)
-    rt = Runtime(names, _current_users(bodies), path)
+    rt = Runtime(names, _current_users(bodies), path, functions=bodies)
     _cache[path] = rt
     return rt
 

@@ -119,8 +119,13 @@ export("is_string", function(v) return type(v) == "string" end)
 export("is_real", function(v) return type(v) == "number" end)
 export("is_numeric", function(v) return type(v) == "number" end)
 export("is_bool", function(v) return type(v) == "boolean" end)
-export("is_array", function(v) return type(v) == "table" and getmetatable(v) == nil end)
-export("is_struct", function(v) return type(v) == "table" end)
+-- arrays and structs are both tables: an array has an element 0 (an empty table counts as either)
+export("is_array", function(v)
+	return type(v) == "table" and getmetatable(v) == nil and (v[0] ~= nil or next(v) == nil)
+end)
+export("is_struct", function(v)
+	return type(v) == "table" and v[0] == nil and rawget(v, "_alive") == nil and not rawget(v, "__is_object")
+end)
 export("is_method", function(v) return type(v) == "function" end)
 export("is_callable", function(v) return type(v) == "function" end)
 export("is_undefined", function(v) return v == nil end)
@@ -143,6 +148,8 @@ local function gm_string(v)
 	elseif t == "nil" then
 		return "undefined"
 	elseif t == "table" then
+		if rawget(v, "_alive") ~= nil then return "ref instance " .. tostring(rawget(v, "_id")) end
+		if rawget(v, "__is_object") then return v.__name end
 		local parts = {}
 		local n = G.array_length(v)
 		if n > 0 then
@@ -293,7 +300,12 @@ export("array_resize", function(t, size)
 	for i = size, n - 1 do t[i] = nil end
 end)
 export("array_get", function(t, i) return t[i] end)
-export("array_set", function(t, i, v) t[i] = v end)
+-- assigning past the end fills the gap with 0
+export("array_set", function(t, i, v)
+	i = floor(i)
+	for k = alen(t), i - 1 do t[k] = 0 end
+	t[i] = v
+end)
 export("array_get_index", function(t, v)
 	for i = 0, alen(t) - 1 do if t[i] == v then return i end end
 	return -1
@@ -316,7 +328,7 @@ local function back0(t, o) for i = 1, #o do t[i - 1] = o[i] end end
 export("array_sort", function(t, asc)
 	local o = to1(t)
 	if type(asc) == "function" then
-		table.sort(o, function(a, b) return asc(a, b) < 0 end)
+		table.sort(o, function(a, b) return G.num(asc(a, b)) < 0 end)
 	elseif asc == false then
 		table.sort(o, function(a, b) return a > b end)
 	else
@@ -424,6 +436,4 @@ export("show_message", G.show_debug_message)
 export("current_time_ms", function() return floor(socket and socket.gettime and socket.gettime() * 1000 or os.clock() * 1000) end)
 export("get_timer", function() return floor((socket and socket.gettime and socket.gettime() or os.clock()) * 1000000) end)
 export("date_current_datetime", function() return os.time() / 86400 + 25569 end)
-export("method", function(ctx, f) return function(...) return f(ctx, ...) end end)
-
 return M

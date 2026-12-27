@@ -79,6 +79,9 @@ def event_name_from_file(fname):
     return None, base
 
 
+# Event name of the generated function that evaluates expression-valued Variable Definitions.
+DEFINITIONS = "definitions"
+
 # ---------------------------------------------------------------------------------------------
 # Model
 
@@ -91,8 +94,43 @@ ASSET_KINDS = {
 }
 
 
+# Asset kinds that the runtime refers to by their name string.
+_NAMED_ASSETS = {"sprite", "sound", "room", "font", "path", "shader", "tileset", "sequence",
+                 "timeline", "animcurve", "particle_system"}
+_COLOUR = re.compile(r"^(\$[0-9A-Fa-f]+|#[0-9A-Fa-f]{6}|\d+)$")
+
+
+def definition_source(vartype, value, assets):
+    """GML expression for the value of a Variable Definition that has to be evaluated by code
+    (`noone`, `INGR.PATTY`, a room instance, an object, ...). None when the plain value that the
+    converter writes to meta.lua is right as it is."""
+    s = str("" if value is None else value).strip()
+    if vartype in (2, 3):               # string, boolean
+        return None
+    if vartype == 5 and not s:          # asset: nothing selected
+        return "noone"
+    if not s:
+        return None
+    if vartype == 5 and assets.get(s) in _NAMED_ASSETS:
+        return None
+    if vartype == 7 and _COLOUR.match(s):
+        return None
+    if vartype != 5:
+        if s.lower() in ("true", "false") or re.match(r'^"[^"\\]*"$', s):
+            return None
+        try:
+            float(s)
+            return None
+        except ValueError:
+            pass
+    return s
+
+
 class CodeUnit:
     """One GML source: an object event, a script, room creation code or instance creation code.
+    Variable Definitions whose value is an expression also become a unit, with one assignment per
+    variable and event DEFINITIONS (kind "event" for the object's own, "instance" for the values
+    set on a room instance).
 
     kind     "event" | "script" | "room" | "instance"
     name     event file base ("Step_0"), script name, room name or instance name
@@ -128,10 +166,14 @@ class CodeUnit:
 
 
 class GMObject:
-    def __init__(self, name, parent=None, sprite=None, props=None):
+    def __init__(self, name, parent=None, sprite=None, props=None, prop_types=None, overrides=None):
         self.name, self.parent, self.sprite = name, parent, sprite
         self.props = dict(props or {})      # Variable Definitions: name -> raw value
+        self.prop_types = dict(prop_types or {})    # name -> GameMaker varType (0 real, 1 int,
+                                                    # 2 string, 3 bool, 4 expression, 5 asset, 7 colour)
+        self.overrides = dict(overrides or {})      # parent's definitions changed by this object
         self.events = []                    # [CodeUnit]
+        self.definitions = None             # CodeUnit | None
 
     def __repr__(self):
         return "<GMObject %s>" % self.name
@@ -144,13 +186,17 @@ class Project:
         self.scripts = {}           # name -> CodeUnit
         self.room_code = []         # [CodeUnit] kind "room"
         self.instance_code = []     # [CodeUnit] kind "instance"
+        self.instance_definitions = []      # [CodeUnit] kind "instance", event DEFINITIONS
         self.assets = {}            # name -> kind ("sprite", "object", ...)
         self.room_order = []
         self.macros = {}
 
     def units(self):
         for o in self.objects.values():
+            if o.definitions is not None:
+                yield o.definitions
             yield from o.events
+        yield from self.instance_definitions
         yield from self.scripts.values()
         yield from self.room_code
         yield from self.instance_code
@@ -162,6 +208,34 @@ class Project:
             seen.append(obj)
             obj = self.objects[obj].parent
         return seen
+
+    def prop_type(self, obj, name):
+        """Declared type of a Variable Definition, looked up through the parents."""
+        for o in self.ancestors(obj):
+            if name in self.objects[o].prop_types:
+                return self.objects[o].prop_types[name]
+        return None
+
+    def _definitions(self, obj, values):
+        lines = []
+        for name, value in values.items():
+            src = definition_source(self.prop_type(obj, name), value, self.assets)
+            if src is not None and self.prop_type(obj, name) is not None:
+                lines.append("%s = %s;" % (name, src))
+        return "\n".join(lines)
+
+    def add_definitions(self, instance_props=()):
+        """Create the DEFINITIONS units. instance_props: [(instance, object, room, {name: value})]."""
+        for o in self.objects.values():
+            src = self._definitions(o.name, dict(o.props, **o.overrides))
+            if src:
+                o.definitions = CodeUnit("event", "Variable Definitions", src,
+                                         "objects/%s/%s.yy" % (o.name, o.name), obj=o.name, event=DEFINITIONS)
+        for inst, obj, room, props in instance_props:
+            src = self._definitions(obj, props)
+            if src:
+                self.instance_definitions.append(CodeUnit(
+                    "instance", inst, src, "rooms/%s/%s.yy" % (room, room), obj=obj, event=DEFINITIONS, room=room))
 
     def parse_all(self):
         """Collect macros project-wide, then parse every unit."""
@@ -180,12 +254,12 @@ class Project:
     # -- in-memory construction (tests) ---------------------------------------------------------
     @classmethod
     def from_sources(cls, objects=None, scripts=None, rooms=None, assets=None, name="test"):
-        """objects: {name: {"parent": str, "props": {..}, "events": {"Step_0": src}}};
+        """objects: {name: {"parent": str, "props": {..}, "prop_types": {..}, "events": {"Step_0": src}}};
         scripts: {name: src}; rooms: {name: {"code": src, "instances": {inst: (obj, src)}}};
         assets: {name: kind}."""
         p = cls(name)
         for oname, d in (objects or {}).items():
-            o = GMObject(oname, d.get("parent"), d.get("sprite"), d.get("props"))
+            o = GMObject(oname, d.get("parent"), d.get("sprite"), d.get("props"), d.get("prop_types"))
             for base, src in d.get("events", {}).items():
                 ev, base = event_name_from_file(base + ".gml")
                 o.events.append(CodeUnit("event", base, src, "objects/%s/%s.gml" % (oname, base),
@@ -207,6 +281,7 @@ class Project:
                     obj=obj, room=rname))
         for aname, kind in (assets or {}).items():
             p.assets.setdefault(aname, kind)
+        p.add_definitions()
         return p.parse_all()
 
 
@@ -222,6 +297,7 @@ def load_project(src):
         raise FileNotFoundError("no .yyp in " + src)
     yyp = load_yy(yyp_path)
     p = Project(yyp.get("name") or os.path.basename(yyp_path)[:-4], src)
+    instance_names, instance_props = [], []
     res = [r["id"]["path"] for r in yyp.get("resources", [])]
 
     def rel(*parts):
@@ -241,7 +317,9 @@ def load_project(src):
             name = y.get("name", name)
             o = GMObject(name, (y.get("parentObjectId") or {}).get("name"),
                          (y.get("spriteId") or {}).get("name"),
-                         {pr["name"]: pr.get("value") for pr in y.get("properties", [])})
+                         {pr["name"]: pr.get("value") for pr in y.get("properties", [])},
+                         {pr["name"]: pr.get("varType", 0) for pr in y.get("properties", [])},
+                         {pr["propertyId"]["name"]: pr.get("value") for pr in y.get("overriddenProperties", [])})
             for f in sorted(os.listdir(d)):
                 if f.endswith(".gml"):
                     ev, base = event_name_from_file(f)
@@ -260,6 +338,10 @@ def load_project(src):
                 p.room_code.append(CodeUnit("room", name, read_gml(cc),
                                             rel(os.path.dirname(path), "RoomCreationCode.gml"), room=name))
             for inst in _room_instances(y.get("layers", [])):
+                instance_names.append(inst["name"])
+                props = {pr["propertyId"]["name"]: pr.get("value") for pr in inst.get("properties", []) or []}
+                if props:
+                    instance_props.append((inst["name"], inst["objectId"]["name"], name, props))
                 if not inst.get("hasCreationCode"):
                     continue
                 f = "InstanceCreationCode_%s.gml" % inst["name"]
@@ -270,6 +352,9 @@ def load_project(src):
 
     order = [n["roomId"]["name"] for n in yyp.get("RoomOrderNodes", [])]
     p.room_order = [r for r in order if p.assets.get(r) == "room"]
+    for n in instance_names:            # instance names are constants in GML
+        p.assets.setdefault(n, "instance")
+    p.add_definitions(instance_props)
     return p.parse_all()
 
 

@@ -9,14 +9,14 @@ What it does automatically:
     by Defold - those are reported and skipped unless an .ogg/.wav with the same name exists
     next to the mp3 or in --extra-sounds)
   * writes game/meta.lua (sprites, objects, fonts, sounds, rooms, room order, game speed)
-  * writes stub Lua files for every object / script / creation code containing the
-    original GML as comments (only when the stub does not exist yet - never overwrites ported code
-    unless --force-stubs)
+  * translates the GML of every object / script / creation code to Lua, with the original GML as
+    comments (only when the Lua file does not exist yet - never overwrites edited code unless
+    --force-stubs). --no-transpile writes empty event functions to port by hand instead.
   * writes game.project, input binding, main collection, factories, material, font.
 
 Usage:
   python3 gm2defold.py <GameMaker project dir> <Defold output dir> [--title T]
-                        [--width W --height H] [--page 4096] [--force-stubs]
+                        [--width W --height H] [--page 4096] [--force-stubs] [--no-transpile]
 """
 import json, os, re, shutil, struct, sys, zlib, argparse, math
 
@@ -24,7 +24,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(HERE, "template")
 sys.path.insert(0, HERE)
 
-from gml.project import load_yy, event_name_from_file, EVENT_NAMES, MOUSE_EVENTS, OTHER_EVENTS  # noqa: E402
+from gml.project import (load_project, load_yy, event_name_from_file, DEFINITIONS,  # noqa: E402
+                         EVENT_NAMES, MOUSE_EVENTS, OTHER_EVENTS)
+from gml.scope import analyze  # noqa: E402
+from gml.codegen import Generator  # noqa: E402
 
 
 # ---------------------------------------------------------------- helpers
@@ -145,6 +148,54 @@ def prop_value(vartype, value):
     if len(t) >= 2 and t[0] == t[-1] and t[0] == '"':
         return t[1:-1], False
     return t, True
+
+
+# ---------------------------------------------------------------- GML -> Lua
+class Transpiler:
+    """Lua for the code units of a project. `code(...)` returns None when there is nothing to use
+    (--no-transpile, or an internal error), so that the caller falls back to an empty stub."""
+
+    def __init__(self, src, enabled=True):
+        self.units, self.problems, self.gen = {}, [], None
+        if not enabled:
+            return
+        self.analysis = analyze(load_project(src))
+        self.gen = Generator(self.analysis)
+        for u in self.analysis.project.units():
+            self.units[self.key(u.kind, u.obj if u.kind == "event" else None, u.name, u.event == DEFINITIONS)] = u
+
+    @staticmethod
+    def key(kind, obj, name, definitions=False):
+        return (kind, obj, "" if definitions and kind == "event" else name, definitions)
+
+    def find(self, kind, obj, name, definitions=False):
+        return self.units.get(self.key(kind, obj, name, definitions))
+
+    def code(self, kind, obj, name, definitions=False):
+        u = self.find(kind, obj, name, definitions)
+        if u is None:
+            return None
+        limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(max(limit, 20000))
+        try:
+            return self.gen.unit(u)
+        except Exception as e:  # a converter bug must not stop the whole conversion
+            self.problems.append("%s: could not be translated, left as an empty stub (%s: %s)" % (
+                u.where, type(e).__name__, e))
+            return None
+        finally:
+            sys.setrecursionlimit(limit)
+
+    def report(self):
+        out = list(self.problems)
+        if self.gen:
+            seen = set()
+            for u, line, message in self.gen.todo:
+                text = "%s:%d: %s" % (u.where, line, message)
+                if text not in seen:
+                    seen.add(text)
+                    out.append(text)
+        return out
 
 
 # ---------------------------------------------------------------- Defold text formats
@@ -359,6 +410,7 @@ def convert(src, dst, args):
         fonts[y["name"]] = {"size": y.get("size", 12), "family": y.get("fontName", ""), "bold": y.get("bold", False)}
 
     # ---- objects
+    lua = Transpiler(src, not args.no_transpile)
     objects = {}
     obj_dir = os.path.join(dst, "game", "objects")
     os.makedirs(obj_dir, exist_ok=True)
@@ -392,16 +444,24 @@ def convert(src, dst, args):
                      objects[name]["parent"], objects[name]["sprite"], objects[name]["visible"], objects[name]["persistent"])]
         if props:
             lines.append("-- Variable Definitions (already applied before create): " + ", ".join(sorted(props)))
-        if exprs:
+        if exprs and not lua.gen:
             lines.append("-- WARNING expression-valued Variable Definitions (meta has the raw string, port them in create): " + "; ".join(exprs))
         lines += ["local O = %s" % name, ""]
+        defs = lua.code("event", name, "", True)
+        if defs:
+            lines.append("-- Variable Definitions that are expressions (runs before create)")
+            lines.append(defs + "\n")
         files = sorted(f for f in os.listdir(odir) if f.endswith(".gml"))
         for f in files:
             ev, base = event_name_from_file(f)
             gml = open(os.path.join(odir, f), encoding="utf-8-sig", errors="replace").read()
             lines.append(long_comment("%s.gml\n%s" % (base, gml)))
+            code = lua.code("event", name, base)
             if isinstance(ev, tuple):
-                lines.append("O.collision = O.collision or {}")
+                lines.append("O.collision = rawget(O, \"collision\") or {}")
+            if code is not None:
+                lines.append(code + "\n")
+            elif isinstance(ev, tuple):
                 lines.append("O.collision[%s] = function(self, other)\nend\n" % lua_str(ev[1]))
             elif ev:
                 lines.append("function O.%s(self)\nend\n" % ev)
@@ -431,7 +491,8 @@ def convert(src, dst, args):
         if os.path.exists(stub) and not args.force_stubs:
             continue
         gml = open(gpath, encoding="utf-8-sig", errors="replace").read() if os.path.exists(gpath) else ""
-        write(stub, "-- Port of GameMaker script %s\n%s\n\n" % (name, long_comment(gml)))
+        code = lua.code("script", None, name)
+        write(stub, "-- Port of GameMaker script %s\n%s\n\n%s" % (name, long_comment(gml), code + "\n" if code else ""))
 
     # ---- rooms
     rooms = {}
@@ -509,15 +570,20 @@ def convert(src, dst, args):
         cc = os.path.join(rdir, "RoomCreationCode.gml")
         if os.path.exists(cc):
             part.append(long_comment("Room creation code %s\n%s" % (name, open(cc, encoding="utf-8-sig", errors="replace").read())))
-            part.append("C[%s] = function()\nend\n" % lua_str(name))
+            part.append((lua.code("room", None, name) or "C[%s] = function()\nend" % lua_str(name)) + "\n")
         for L in layers:
             for inst in L.get("instances", []):
+                defs = lua.code("instance", None, inst["name"], True)
+                if defs:
+                    part.append("-- Variable Definitions of %s (%s in %s) that are expressions" % (inst["name"], inst["obj"], name))
+                    part.append(defs + "\n")
                 if inst.get("code"):
                     f = os.path.join(rdir, "InstanceCreationCode_%s.gml" % inst["name"])
                     if os.path.exists(f):
                         part.append(long_comment("Instance creation code %s (%s in %s)\n%s" % (
                             inst["name"], inst["obj"], name, open(f, encoding="utf-8-sig", errors="replace").read())))
-                        part.append("C[%s] = function(self)\nend\n" % lua_str(inst["name"]))
+                        part.append((lua.code("instance", None, inst["name"]) or
+                                     "C[%s] = function(self)\nend" % lua_str(inst["name"])) + "\n")
         if part:
             room_code_parts.append("\n".join(part))
     order = [r for r in order if r in rooms] + sorted(r for r in rooms if r not in order)
@@ -546,7 +612,8 @@ def convert(src, dst, args):
         write(code_path, "-- Room / instance creation code (ported from GML).\n"
                          "-- C[room_name] = function() end            : room creation code (runs after instance creates)\n"
                          "-- C[instance_name] = function(self) end    : instance creation code (runs right after that instance's create)\n"
-                         "local C = {}\n\n" + "\n\n".join(room_code_parts) + "\n\nreturn C\n")
+                         "-- C.definitions[instance_name]             : its Variable Definitions that are expressions (before any create)\n"
+                         "local C = {definitions = {}}\n\n" + "\n\n".join(room_code_parts) + "\n\nreturn C\n")
 
     # ---- display size
     first = rooms[order[0]] if order else {"width": 1366, "height": 768, "views_enabled": False, "views": []}
@@ -588,6 +655,10 @@ def convert(src, dst, args):
     gp = gp.replace("{TITLE}", title).replace("{W}", str(dw)).replace("{H}", str(dh)).replace("{FPS}", str(int(game_speed)))
     write(os.path.join(dst, "game.project"), gp)
     write(os.path.join(dst, ".gitignore"), "/.internal\n/build\n.externalToolBuilders\n.DS_Store\nThumbs.db\n")
+    problems = lua.report()
+    if problems:
+        report.append("CODE THAT NEEDS ATTENTION (%d):" % len(problems))
+        report += ["  " + p for p in problems]
     print("\n".join(report))
     print("converted %s -> %s (%d sprites, %d objects, %d rooms, %d sounds, display %dx%d)" % (
         proj_name, dst, len(sprites), len(objects), len(rooms), len(sound_comps), dw, dh))
@@ -603,6 +674,7 @@ if __name__ == "__main__":
     ap.add_argument("--page", type=int, default=2048)
     ap.add_argument("--extra-sounds", help="dir with <sound>.ogg/.wav replacements (e.g. converted mp3s) or extra generated sounds")
     ap.add_argument("--extra-sprites", help="dir with sprites.json + pngs for sprites generated outside GameMaker")
-    ap.add_argument("--force-stubs", action="store_true")
+    ap.add_argument("--force-stubs", action="store_true", help="overwrite existing game/*.lua files")
+    ap.add_argument("--no-transpile", action="store_true", help="write empty event functions instead of translating the GML")
     ap.add_argument("--trim", action="store_true", help="trim transparent borders of big images in the atlas (saves texture memory)")
     convert(os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), ap.parse_args())

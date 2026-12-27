@@ -7,12 +7,10 @@ on a small GameMaker-compatible Lua runtime. The runtime keeps the GML function 
 model and the room semantics, so ported code looks almost the same as the original.
 
 > [!IMPORTANT]
-> **Project status: asset converter + runtime.** gm2defold converts all assets and metadata
-> automatically. It does not translate GML to Lua yet: it writes Lua stubs that contain the
-> original GML, and you port the logic by hand.
-> An automatic GML→Lua transpiler is in progress. Its first two stages are complete: the GML
-> lexer and parser, and the semantic pass that resolves every identifier of a project (`gml/`).
-> The converter doesn't use them to generate code yet (see [GML front end](#gml-front-end)).
+> **Project status: assets, metadata and GML code are converted automatically.** Every event, script
+> and creation code is translated to Lua, with the original GML kept above it as a comment.
+> What the runtime doesn't have yet (surfaces, audio buffers, shaders, ... see
+> [Supported features](#supported-features)) is listed after the conversion and needs hand-porting.
 
 ---
 
@@ -23,7 +21,7 @@ model and the room semantics, so ported code looks almost the same as the origin
 - [Quick start](#quick-start)
 - [Usage](#usage)
 - [How it works](#how-it-works)
-- [GML front end](#gml-front-end)
+- [GML to Lua](#gml-to-lua)
 - [Project layout](#project-layout)
 - [Supported features](#supported-features)
 - [Testing your port](#testing-your-port)
@@ -40,13 +38,15 @@ model and the room semantics, so ported code looks almost the same as the origin
 - **Rooms** carry over every instance, layer, view, creation code, the room order and the game speed.
 - **Objects** keep their parent chain, sprite, visibility, persistence and Variable Definitions,
   including per-instance overrides.
+- **GML becomes Lua** you can read and edit: events, scripts, constructors, structs, methods,
+  `with`, `switch`, `try`, room and instance creation code (see [GML to Lua](#gml-to-lua)).
 - **Fonts** map to a built-in monospace font scaled to the GameMaker point size.
 - **Input** gets a full keyboard and mouse binding with GameMaker key codes.
 - **The runtime** (`template/gm/`) has about 2,500 lines of Lua implementing instances, events,
   alarms, collisions, motion, drawing, text, views, audio, input, ds_* structures, arrays, strings
   and INI saving, all under the GML names.
-- **Re-running the converter is safe.** Generated files are refreshed, but stubs you have already
-  ported are never overwritten.
+- **Re-running the converter is safe.** Assets, metadata and the runtime are refreshed, but existing
+  `game/` Lua code is never overwritten unless you ask for it with `--force-stubs`.
 - **There is a headless build and test loop.** You can build, run, script input and take
   screenshots from the command line.
 
@@ -71,7 +71,7 @@ cd gm2defold
 # 1. Convert
 python3 gm2defold.py "/path/to/MyGame" ../MyGameDefold --title "My Game"
 
-# 2. Port the GML in ../MyGameDefold/game/**/*.lua
+# 2. Look at "CODE THAT NEEDS ATTENTION" in the output, and fix it in ../MyGameDefold/game/**/*.lua
 
 # 3. Build (Lua syntax errors show up here)
 ./build.sh ../MyGameDefold
@@ -96,7 +96,8 @@ python3 gm2defold.py <gamemaker_project_dir> <defold_output_dir> [options]
 | `--trim` | Trim transparent borders of large images in the atlas to save texture memory. |
 | `--extra-sounds DIR` | `<name>.wav/.ogg` files that replace project sounds with the same name (for example converted mp3s). Any other files there are added as extra sounds. |
 | `--extra-sprites DIR` | Sprites made outside GameMaker. `DIR/sprites.json` describes them (see below). |
-| `--force-stubs` | Regenerate the object and script stubs. **This overwrites ported code.** |
+| `--force-stubs` | Regenerate the Lua code of objects, scripts and rooms. **This overwrites your edits.** |
+| `--no-transpile` | Write empty event functions with the GML as comments, to port by hand. |
 
 `sprites.json` format for `--extra-sprites`:
 
@@ -128,8 +129,8 @@ several games can run at the same time.
  ├── sprites/   ─────────────────────────────▶ assets/  (paged atlas)
  ├── sounds/    ─────────────────────────────▶ sounds/  (sound components)
  ├── rooms/, objects/, fonts/  (metadata) ───▶ game/meta.lua
- ├── objects/*.gml, scripts/*.gml  ──────────▶ game/objects/*.lua, game/scripts/*.lua   (stubs)
- └── room / instance creation code ──────────▶ game/room_code.lua                       (stubs)
+ ├── objects/*.gml, scripts/*.gml  ──────────▶ game/objects/*.lua, game/scripts/*.lua   (Lua code)
+ └── room / instance creation code ──────────▶ game/room_code.lua                       (Lua code)
                                                gm/        GameMaker-compatible runtime
                                                main/      collection, material, font, main.script
                                                game.project, input/
@@ -156,10 +157,10 @@ The runtime runs the GameMaker event order every frame: begin step, alarms, step
 end step, then the draw events. It inherits events through parents, calls `draw_self()` when an
 object has no draw event, and handles room transitions and persistent instances.
 
-## GML front end
+## GML to Lua
 
-`gml/` is a standalone GML 2.3+ front end: a lexer, a parser and a semantic pass. It is the first
-part of the planned transpiler, and code generation will be built on top of it.
+`gml/` is the GML 2.3+ transpiler: a lexer, a parser, a semantic pass, type inference and a code
+generator. The converter uses it, and it also works on its own (`python3 -m gml`).
 
 ### Parser
 
@@ -250,6 +251,36 @@ python3 -m gml --scope --functions path/to/MyGame   # script functions and their
 python3 -m gml --scope --symbols path/to/MyGame     # how every identifier was resolved
 ```
 
+### Code generator
+
+`gml/types.py` infers which variables can hold numbers, booleans, strings, arrays or structs, and
+`gml/codegen.py` uses that to write plain Lua where it is safe and a runtime helper where it isn't:
+
+| GML | Lua |
+|---|---|
+| `if (n)` | `if truthy(n)`; comparisons and `keyboard_check(...)` stay as they are |
+| `a + b` | `a + b` for numbers, `a .. b` for strings, `gm.add(a, b)` when unknown |
+| `a == b` | `a == b`; `gm.eq(a, b)` when fractions or booleans need GameMaker's rules |
+| `div`, `mod`, `&`, `<<` | `gm.div`, `math.fmod`, `gm.band`, `gm.shl` |
+| `for (var i = 0; i < n; i++)` | `for i = 0, n - 1 do` when nothing in the loop changes `i` or `n`, else `while` |
+| `continue`, `break` in `switch`/`with`/`try` | `repeat ... until true` and flags; never `goto` |
+| `with (obj) { ... }` | `with_(obj, function(o) ... end)`; `break` is `return false` |
+| `objX.v`, `objX.v = 1` | `first(objX).v`, `gm.set(objX, "v", 1)` |
+| `function() { hp--; }` as a value | `method(self, function(self) ... end)` |
+| `function foo() { hp--; }` in a script | `function foo(self)`, called as `foo(self)` |
+| `function A() : B() constructor` | `A = gm.constructor("A", function(self) ... end, "B")`, `gm.new(A)` |
+| code outside functions in a script | `gm.script_init(function() ... end)` |
+| Variable Definitions that are expressions | `function O.definitions(self)`, run before `create` |
+| functions the runtime doesn't have | `gm.unsupported("name", ...)`: a warning, and `undefined` |
+
+The output runs on LuaJIT and on Lua 5.1 (HTML5). Known differences: writing past the end of a
+non-empty array with a computed index leaves `undefined`, not `0`, in the gap, and integers are
+doubles, so 64-bit values above 2^53 lose precision.
+
+```bash
+python3 -m gml --lua path/to/MyGame                 # print the Lua of every event and script
+```
+
 ## Project layout
 
 ```
@@ -257,10 +288,10 @@ gm2defold/
 ├── gm2defold.py        Converter
 ├── build.sh            Headless build with bob
 ├── run.sh              Run, log, screenshot, scripted input
-├── gml/                GML front end: lexer, parser, AST, project loader, semantic pass
+├── gml/                GML to Lua: lexer, parser, project loader, semantic pass, types, code generator
 ├── tests/              Unit tests (python3 -m unittest discover -s tests)
 ├── template/
-│   ├── gm/             Runtime: gm.lua, draw.lua, audio.lua, lib.lua
+│   ├── gm/             Runtime: gm.lua, ops.lua, draw.lua, audio.lua, lib.lua
 │   ├── main/           main.script, sprite material/shaders, font
 │   └── game.project
 ├── tools/
@@ -284,7 +315,7 @@ gm2defold/
 | INI saving (`ini_*`) | ✅ |
 | Collision masks | ⚠️ bounding boxes only (rotated masks become rotated AABBs) |
 | mp3 sounds | ⚠️ convert them first with `tools/mp3towav.ps1` |
-| Surfaces, `sprite_create_from_surface` | ❌ stubs; pre-render the art instead |
+| Surfaces, `sprite_create_from_surface` | ❌ reported; pre-render the art instead |
 | Shaders, tile layers, paths, sequences, particles, gamepads | ❌ |
 
 ## Testing your port
@@ -312,12 +343,11 @@ game keeps running, so check the log after every run.
 
 ## Roadmap
 
-The main goal is a **fully automatic GML → Lua transpiler**, so a GameMaker project converts into a
-playable Defold project with no manual porting. The planned steps are:
+The goal is that a GameMaker project converts into a playable Defold project with no manual porting:
 
 - [x] GML lexer and parser (GML 2.3+ syntax, structs, methods, constructors, error recovery)
 - [x] Scope resolution (locals, instance variables, globals, assets, script functions)
-- [ ] Lua code generation that applies the rules automatically (Lua 5.1 / HTML5 safe)
+- [x] Lua code generation that applies the rules automatically (Lua 5.1 / HTML5 safe)
 - [ ] Runtime coverage: surfaces through render targets, audio buffers, automatic mp3 conversion
 - [ ] A conversion report and `--strict` mode
 - [ ] An end-to-end test suite against a corpus of GameMaker projects

@@ -314,7 +314,8 @@ class Loader(unittest.TestCase):
             write("sprites/sprA/sprA.yy", "{}")
             p = load_project(d)
         self.assertEqual(p.name, "Game")
-        self.assertEqual(p.assets, {"objA": "object", "scrB": "script", "rmMain": "room", "sprA": "sprite"})
+        self.assertEqual(p.assets, {"objA": "object", "scrB": "script", "rmMain": "room", "sprA": "sprite",
+                                        "inst_1": "instance"})
         self.assertEqual([(u.kind, u.label, u.event) for u in p.units()],
                          [("event", "objA/Alarm_3", "alarm3"), ("event", "objA/Create_0", "create"),
                           ("script", "scrB", None), ("room", "rmMain (room creation code)", None),

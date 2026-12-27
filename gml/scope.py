@@ -122,6 +122,7 @@ class FunctionInfo:
         self.statics = set()
         self.lua = name
         self.referenced = False  # used as a value (callback, method(), script_execute)
+        self.uses_arguments = False     # uses argument0, argument[i] or argument_count
         self.needs_self = False
 
     @property
@@ -396,7 +397,7 @@ class _Resolver:
             self.call(node.parent, new=True)
         self.stmts(node.body.body)
         self.func, self.frames = outer_func, outer_frames
-        if decl and kind == "method" and node.name:
+        if decl and not top_script and node.name:
             # `function foo() {}` inside an event or constructor is a method variable of self
             self.assign_name(node.name)
         return info
@@ -540,8 +541,15 @@ class _Resolver:
                     (self.a.globals if callee.name == "variable_global_set" else self.a.assigned).add(name)
         else:
             self.expr(callee)
-        for arg in e.args:
-            self.expr(arg)
+        # method(struct, function() {...}): the function's self is that struct
+        rebound = (callee.kind == "Ident" and callee.name == "method" and callee.sym.kind == RUNTIME
+                   and len(e.args) == 2 and e.args[1].kind == "Function"
+                   and not (e.args[0].kind == "Ident" and e.args[0].name in ("self", "id")))
+        for i, arg in enumerate(e.args):
+            if rebound and i == 1:
+                self.function(arg, decl=False, struct_frame=Frame("struct"))
+            else:
+                self.expr(arg)
 
     # -- identifiers -------------------------------------------------------------------------
     def mark_self(self, frame=None):
@@ -568,6 +576,7 @@ class _Resolver:
         if name in func.statics:
             return Symbol(STATIC, name, B.lua_safe(name))
         if name in B.ARGUMENT_VARS:
+            func.uses_arguments = True
             return Symbol(ARGUMENT, name)
         if name in B.KEYWORD_IDENTS:
             if name == "self":
@@ -666,7 +675,7 @@ def _collect_globalvars(project):
 def _name_clashes(a):
     reserved = B.LUA_GLOBALS | B.RUNTIME_HELPERS | B.LUA_KEYWORDS
     for name, kind in sorted(a.project.assets.items()):
-        if kind == "script":
+        if kind in ("script", "instance"):
             continue
         if name in reserved:
             a.diagnostics.append(Diagnostic(
